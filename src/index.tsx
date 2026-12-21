@@ -1,6 +1,5 @@
 import {
   ButtonItem,
-  findModule,
   PanelSection,
   PanelSectionRow,
   SliderField,
@@ -32,61 +31,28 @@ function saveSettings(s: Settings) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
 }
 
-type ClassMap = Record<string, string>;
-const isClassMap = (e: any, ...keys: string[]) =>
-  e && typeof e === "object" && keys.every((k) => typeof e[k] === "string");
+// Steam's CSS class names are scrambled and no longer exposed by name, so rely on what stays
+// readable in the page: the "Layout_*" class on the keyboard, its DOM structure, and the CSS
+// variables that Steam's keyboard themes are built on.
+const KEYBOARD = 'div[class*=" Layout_"]';
+// Wrapper below the page: first child is a dark blurred backdrop, second one holds the keyboard.
+const POSITIONER = `div:has(> div:first-child + div > ${KEYBOARD})`;
+// Resting key backgrounds. Focused/touched/toggled keys use other variables and stay solid.
+const KEY_BACKGROUNDS = ["", "meta-", "tab-", "caps-", "shift-", "enter-", "backspace-", "spacebar-", "spacer-", "deadkey-"];
 
-interface KeyboardClasses {
-  container?: string; // outer keyboard container
-  positioner?: string; // wrapper that Steam lays out below the page
-  glass?: string; // dark blurred backdrop behind the keyboard
-  keys?: ClassMap; // keyboard and key classes
-}
-
-// Steam's class names are hashed and change between updates, so look them up at runtime.
-let classes: KeyboardClasses | null = null;
-function getClasses(): KeyboardClasses {
-  if (classes?.keys && classes.container) return classes;
-  const vk = findModule((e) => isClassMap(e, "VirtualKeyboardContainer", "VirtualKeyboardStandaloneContainer"));
-  const glass = findModule((e) => isClassMap(e, "BackgroundGlass", "Blur"));
-  const keys = findModule((e) => isClassMap(e, "Keyboard", "KeyboardKey", "KeyboardRow", "Focused"));
-  classes = {
-    container: vk?.VirtualKeyboardContainer,
-    positioner: vk?.Positioner,
-    glass: glass?.BackgroundGlass,
-    keys,
-  };
-  return classes;
-}
-
-function buildCss(s: Settings): string {
+function buildCss(s: Settings, onWebPage: boolean): string {
   if (!s.enabled) return "";
-  const c = getClasses();
   const a = s.opacity / 100;
-  let css = "";
-
-  if (c.keys) {
-    // Fade only the backgrounds so the key labels stay readable.
-    const k = c.keys;
-    const not = [k.Focused, k.Touched, k.ToggleOn]
-      .filter(Boolean)
-      .map((x) => `:not(.${x})`)
-      .join("");
-    css += `.${k.Keyboard} { background-color: rgba(35, 38, 46, ${a}) !important; text-shadow: 0 0 3px #000, 0 0 6px #000; }\n`;
-    css += `.${k.Keyboard} .${k.KeyboardKey}${not} { background-color: rgba(14, 20, 27, ${Math.min(1, a + 0.1)}) !important; }\n`;
-  } else {
-    // Fallback: fade the whole keyboard.
-    const sel = c.container ? `.${c.container}` : '[class*="VirtualKeyboardContainer"]';
-    css += `${sel} { opacity: ${Math.max(0.2, a)} !important; }\n`;
-  }
-
-  if (c.positioner && c.glass) {
-    // Steam draws a dark blurred panel behind the keyboard; hide it so the page shows through.
-    css += `.${c.positioner} > .${c.glass} { opacity: 0 !important; }\n`;
-  }
-  if (s.overlay && c.positioner) {
+  const key = `rgba(14, 20, 27, ${Math.min(1, a + 0.1)})`;
+  // Fade only the backgrounds so the key labels stay readable.
+  let css = `${KEYBOARD} { --background-color: rgba(35, 38, 46, ${a}) !important; text-shadow: 0 0 3px #000, 0 0 6px #000; `;
+  css += KEY_BACKGROUNDS.map((k) => `--key-${k}background-color: ${key} !important;`).join(" ") + " }\n";
+  // Steam paints the same background again behind the keyboard, plus a dark blurred panel.
+  css += `div:has(> ${KEYBOARD})::before { background: transparent !important; }\n`;
+  css += `${POSITIONER} > div:first-child { opacity: 0 !important; }\n`;
+  if (s.overlay && !onWebPage) {
     // Float the keyboard over the page instead of letting Steam shrink the page above it.
-    css += `.${c.positioner} { position: absolute !important; left: 0; right: 0; bottom: 0; z-index: 6000; }\n`;
+    css += `${POSITIONER} { position: absolute !important; left: 0; right: 0; bottom: 0; z-index: 6000; }\n`;
   }
   return css;
 }
@@ -104,12 +70,30 @@ function steamWindows(): Window[] {
   return list;
 }
 
+// Store/web pages are drawn in a separate view on top of Steam's UI, so a floating keyboard ends
+// up hidden behind them. There, let Steam shrink the page as usual.
+const WEB_ROUTES = ["/steamweb", "/externalweb", "/browser"];
+function steamInstance(w: Window): any {
+  const list = (window as any).SteamUIStore?.WindowStore?.SteamUIWindows ?? [];
+  return Array.from(list as any[]).find((i) => (i.BrowserWindow ?? i.m_BrowserWindow) === w);
+}
+
+// Re-apply as soon as the page changes.
+const listeners = new Map<any, () => void>();
+function watchRoute(history: any) {
+  if (!history?.listen || listeners.has(history)) return;
+  listeners.set(history, history.listen(() => setTimeout(applyStyles, 0)));
+}
+
 let current = loadSettings();
 
 function applyStyles() {
-  const text = buildCss(current);
   for (const w of steamWindows()) {
     try {
+      const history = steamInstance(w)?.m_history;
+      watchRoute(history);
+      const path: string = history?.location?.pathname ?? "";
+      const text = buildCss(current, WEB_ROUTES.some((x) => path.startsWith(x)));
       const d = w.document;
       let el = d.getElementById(STYLE_ID) as HTMLStyleElement | null;
       if (!el) {
@@ -211,6 +195,8 @@ export default definePlugin(() => {
     icon: <KeyboardIcon />,
     onDismount() {
       clearInterval(timer);
+      listeners.forEach((unlisten) => unlisten());
+      listeners.clear();
       removeStyles();
     },
   };
