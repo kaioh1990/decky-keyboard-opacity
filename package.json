@@ -1,6 +1,6 @@
 {
   "name": "decky-keyboard-opacity",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Decky plugin that makes the Steam Deck on-screen keyboard translucent with an adjustable opacity slider",
   "type": "module",
   "scripts": {

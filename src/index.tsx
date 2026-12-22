@@ -1,12 +1,13 @@
 import {
   ButtonItem,
+  Field,
   PanelSection,
   PanelSectionRow,
   SliderField,
   staticClasses,
   ToggleField,
 } from "@decky/ui";
-import { definePlugin } from "@decky/api";
+import { definePlugin, toaster } from "@decky/api";
 import { useState } from "react";
 
 interface Settings {
@@ -37,6 +38,15 @@ function saveSettings(s: Settings) {
 const KEYBOARD = 'div[class*=" Layout_"]';
 // Wrapper below the page: first child is a dark blurred backdrop, second one holds the keyboard.
 const POSITIONER = `div:has(> div:first-child + div > ${KEYBOARD})`;
+// Backup when Steam renames those classes: find the keyboard through Steam's keyboard component
+// (its method names survive minification) and tag the same elements with data-kbo attributes.
+const TAG = "data-kbo";
+const SEL = {
+  keyboard: `${KEYBOARD}, [${TAG}="keyboard"]`,
+  keyboardParent: `div:has(> ${KEYBOARD}), [${TAG}="kbparent"]`,
+  positioner: `${POSITIONER}, [${TAG}="positioner"]`,
+  backdrop: `${POSITIONER} > div:first-child, [${TAG}="backdrop"]`,
+};
 // Resting key backgrounds. Focused/touched/toggled keys use other variables and stay solid.
 const KEY_BACKGROUNDS = ["", "meta-", "tab-", "caps-", "shift-", "enter-", "backspace-", "spacebar-", "spacer-", "deadkey-"];
 
@@ -45,14 +55,14 @@ function buildCss(s: Settings, onWebPage: boolean): string {
   const a = s.opacity / 100;
   const key = `rgba(14, 20, 27, ${Math.min(1, a + 0.1)})`;
   // Fade only the backgrounds so the key labels stay readable.
-  let css = `${KEYBOARD} { --background-color: rgba(35, 38, 46, ${a}) !important; text-shadow: 0 0 3px #000, 0 0 6px #000; `;
+  let css = `${SEL.keyboard} { --background-color: rgba(35, 38, 46, ${a}) !important; text-shadow: 0 0 3px #000, 0 0 6px #000; `;
   css += KEY_BACKGROUNDS.map((k) => `--key-${k}background-color: ${key} !important;`).join(" ") + " }\n";
   // Steam paints the same background again behind the keyboard, plus a dark blurred panel.
-  css += `div:has(> ${KEYBOARD})::before { background: transparent !important; }\n`;
-  css += `${POSITIONER} > div:first-child { opacity: 0 !important; }\n`;
+  css += SEL.keyboardParent.split(", ").map((x) => `${x}::before`).join(", ") + " { background: transparent !important; }\n";
+  css += `${SEL.backdrop} { opacity: 0 !important; }\n`;
   if (s.overlay && !onWebPage) {
     // Float the keyboard over the page instead of letting Steam shrink the page above it.
-    css += `${POSITIONER} { position: absolute !important; left: 0; right: 0; bottom: 0; z-index: 6000; }\n`;
+    css += `${SEL.positioner} { position: absolute !important; left: 0; right: 0; bottom: 0; z-index: 6000; }\n`;
   }
   return css;
 }
@@ -87,6 +97,47 @@ function watchRoute(history: any) {
 
 let current = loadSettings();
 
+type Found = "classes" | "backup" | "none";
+
+function keyboardComponent(d: Document): any {
+  for (const el of Array.from(d.querySelectorAll("div"))) {
+    const k = Object.keys(el).find((x) => x.startsWith("__reactFiber"));
+    if (!k) continue;
+    let f = (el as any)[k];
+    for (let i = 0; f && i < 12; i++, f = f.return)
+      if (f.stateNode && typeof f.stateNode.RenderSteamItemsAndEmojiKeyboard === "function") return f.stateNode;
+  }
+  return null;
+}
+
+// Finds the keyboard in one window and, when Steam's class names no longer match, tags it for the CSS.
+function findKeyboard(w: Window, deep: boolean): Found {
+  const d = w.document;
+  if (d.querySelector(KEYBOARD) && d.querySelector(POSITIONER)) return "classes";
+  if (!deep) {
+    if (d.querySelector(`[${TAG}="keyboard"]`)) return "backup";
+    // The page-wide search only runs while a keyboard is actually on screen.
+    if (!steamInstance(w)?.VirtualKeyboardManager?.IsShowingVirtualKeyboard?.Value) return "none";
+  }
+  const comp = keyboardComponent(d);
+  const ref = comp?.m_keyboardDiv;
+  const kb: HTMLElement | null = ref?.current ?? (ref instanceof (w as any).HTMLElement ? ref : null);
+  if (!kb) return "none";
+  d.querySelectorAll(`[${TAG}]`).forEach((x) => x.removeAttribute(TAG));
+  kb.setAttribute(TAG, "keyboard");
+  kb.parentElement?.setAttribute(TAG, "kbparent");
+  // The positioner: the nearest ancestor whose second child holds the keyboard (its first is the backdrop).
+  for (let node: HTMLElement | null = kb, i = 0; node?.parentElement && i < 5; node = node.parentElement, i++) {
+    const parent: HTMLElement = node.parentElement;
+    if (parent.children.length >= 2 && parent.children[1] === node) {
+      parent.setAttribute(TAG, "positioner");
+      parent.children[0].setAttribute(TAG, "backdrop");
+      break;
+    }
+  }
+  return "backup";
+}
+
 function applyStyles() {
   for (const w of steamWindows()) {
     try {
@@ -94,6 +145,7 @@ function applyStyles() {
       watchRoute(history);
       const path: string = history?.location?.pathname ?? "";
       const text = buildCss(current, WEB_ROUTES.some((x) => path.startsWith(x)));
+      findKeyboard(w, false);
       const d = w.document;
       let el = d.getElementById(STYLE_ID) as HTMLStyleElement | null;
       if (!el) {
@@ -126,6 +178,30 @@ function showKeyboard() {
   }
 }
 
+// "Check & repair": open the keyboard, look for it the deep way, re-apply, and say what was found.
+async function checkAndRepair(): Promise<string> {
+  showKeyboard();
+  await new Promise((r) => setTimeout(r, 700));
+  let found: Found = "none";
+  let varsOk = false;
+  for (const w of steamWindows()) {
+    try {
+      const f = findKeyboard(w, true);
+      if (f === "none") continue;
+      found = f;
+      const kb = w.document.querySelector(SEL.keyboard);
+      varsOk = !!kb && w.getComputedStyle(kb).getPropertyValue("--key-background-color").trim() !== "";
+    } catch {
+      /* ignore */
+    }
+  }
+  applyStyles();
+  if (found === "none") return "Couldn't find the keyboard. Steam changed it too much for the automatic fix; it needs an update.";
+  const how = found === "classes" ? "the usual way" : "the backup way (Steam renamed its classes)";
+  if (!varsOk) return `Found the keyboard ${how}, but Steam renamed its key colours, so the keys may stay solid. It needs an update.`;
+  return `Working: found the keyboard ${how} and re-applied the opacity.`;
+}
+
 function KeyboardIcon() {
   return (
     <svg viewBox="0 0 24 24" width="1em" height="1em" fill="currentColor">
@@ -139,6 +215,8 @@ function KeyboardIcon() {
 
 function Content() {
   const [s, setS] = useState<Settings>(current);
+  const [report, setReport] = useState<string>("");
+  const [checking, setChecking] = useState(false);
   const update = (patch: Partial<Settings>) => {
     const next = { ...s, ...patch };
     current = next;
@@ -179,11 +257,32 @@ function Content() {
           Show keyboard to preview
         </ButtonItem>
       </PanelSectionRow>
+      <PanelSectionRow>
+        <ButtonItem
+          layout="below"
+          disabled={checking}
+          onClick={async () => {
+            setChecking(true);
+            const r = await checkAndRepair();
+            setReport(r);
+            setChecking(false);
+            toaster.toast({ title: "Keyboard Opacity", body: r });
+          }}
+        >
+          {checking ? "Checking…" : "Check & repair"}
+        </ButtonItem>
+      </PanelSectionRow>
+      {report && (
+        <PanelSectionRow>
+          <Field description={report} />
+        </PanelSectionRow>
+      )}
     </PanelSection>
   );
 }
 
 export default definePlugin(() => {
+  (window as any).__keyboardOpacityCheck = checkAndRepair; // for scripted checks
   applyStyles();
   // Re-apply periodically to catch newly opened Steam windows.
   const timer = setInterval(applyStyles, 3000);
@@ -198,6 +297,7 @@ export default definePlugin(() => {
       listeners.forEach((unlisten) => unlisten());
       listeners.clear();
       removeStyles();
+      delete (window as any).__keyboardOpacityCheck;
     },
   };
 });
